@@ -650,6 +650,17 @@ ${tabs(n, "read")}
       if (fm) { e.stopPropagation(); return showFamous(n, g, +fm.dataset.f, fm); }
     });
     dictPress(poem);
+    // A plate takes its height as it loads and the text after it moves down the page: see plateIn.
+    const grown = new ResizeObserver(() => {
+      if (!poem.isConnected) return grown.disconnect();
+      if (reader && !reader.paged && reader.ph && poem.offsetHeight !== reader.ph) plateIn();
+    });
+    grown.observe(poem);
+    // Scroll layout: once the view has faded in, its animation is let go. Left filling, it keeps the whole text as an animated
+    // layer, and with the page listening for a pinch every repaint of a full-length text is slow (the top bar took 0.4 s to
+    // come back in a long play). isolation keeps what the filling animation gave: the plates blend inside the view, as before.
+    const view = poem.closest(".fade");
+    if (view && mode === "scroll") view.addEventListener("animationend", (e) => { if (e.target === view) { view.style.animation = "none"; view.style.isolation = "isolate"; } });
     // Pages are laid out by column: plates must have their size before the pages are counted.
     if (mode !== "scroll") poem.querySelectorAll("img[loading=lazy]").forEach((im) => { im.loading = "eager"; });
     reader = { n, total, els: [...poem.querySelectorAll(".ln")], tops: [], lastL: 0, g, target: at, t0: performance.now(), paged: mode !== "scroll", spread: mode === "spread" };
@@ -667,9 +678,14 @@ ${tabs(n, "read")}
     };
   }
 
+  // A view fades in with a small rise (.fade): rise is how far it still has to go, so lines are placed where they will rest.
+  const rise = (el) => { const v = el && el.closest(".fade"), t = v && getComputedStyle(v).transform; return t && t !== "none" ? new DOMMatrixReadOnly(t).m42 : 0; };
   function measure() {
     if (!reader) return;
-    reader.tops = reader.els.map((el) => el.getBoundingClientRect().top + scrollY);
+    const d = scrollY - rise(reader.els[0]);
+    reader.tops = reader.els.map((el) => el.getBoundingClientRect().top + d);
+    const col = reader.els[0] && reader.els[0].closest("#poem");
+    reader.ph = col ? col.offsetHeight : 0;   // the text block's height as measured: a plate loading changes it
   }
   // ── holding the place: the reader is anchored to a line, never to a scroll offset ──
   // lineAt: the line at viewport height y (scroll layout) and where its top sits. holdLine puts that line back there
@@ -692,6 +708,23 @@ ${tabs(n, "read")}
     }
     measure(); track();
   }
+  // A plate takes its height as it loads. Above the reading line it pushes the text down the page. Where the browser has not
+  // kept the view itself (Safari does not), the page is scrolled by what was added, and no more: a scroll under way goes on.
+  // Either way the page has moved without the reader, and the top bar stays as it is.
+  function plateIn() {
+    const r = reader;
+    if (!r || r.paged) return;
+    const a = r.hold, i = a ? r.els.indexOf(a.el) : -1;
+    if (i >= 0 && i < r.tops.length) {
+      const top = a.el.getBoundingClientRect().top;
+      const grew = top - rise(a.el) + scrollY - r.tops[i], d = top - a.top;   // down the page, and on screen
+      if (grew > 1) {
+        if (Math.abs(d - grew) < Math.abs(d)) scrollBy(0, grew);
+        lastY += grew;
+      }
+    }
+    measure(); track();
+  }
   // The line under a point, by number (page layouts turn to the page that holds it).
   const lineNoAt = (x, y) => { const el = document.elementFromPoint(x, y); const ln = el && el.closest && el.closest(".ln"); return ln ? +ln.dataset.l : 0; };
   let lastW = innerWidth;
@@ -710,11 +743,14 @@ ${tabs(n, "read")}
     // A new width reflows the verse: go back to the line that was at the top. A new height alone (the phone's address bar) moves nothing.
     if (wider) holdLine(r.hold); else { measure(); track(); }
   });
-  // A link to a line lands it below a few lines of lead-in (the line's scroll margin). A resumed launch puts the line back at
-  // the top of the reading area, where it was when it was saved.
+  // A link to a line lands it below a few lines of lead-in (the line's scroll margin). A resumed launch puts the line back
+  // where it was on screen when it was saved (pos.y, good for the same width and text size), or at the top of the reading area.
   function land(el) {
     el.scrollIntoView({ block: "start" });
-    if (resumeAt === location.hash) scrollBy(0, el.getBoundingClientRect().top - 104);
+    if (resumeAt !== location.hash) return;
+    const p = store.get("pos", null);
+    const same = p && placeHash(p) === resumeAt && el.id === `l-${p.l}` && p.w === innerWidth && p.s === tsi && Number.isFinite(p.y);
+    scrollBy(0, el.getBoundingClientRect().top - rise(el) - (same ? Math.min(110, Math.max(p.y, -0.75 * innerHeight)) : 104));
   }
   // Web fonts change where lines wrap: when they arrive, land on the asked-for line again, unless the reader has moved since.
   // (fonts.ready can settle before the first font is asked for, so each finished batch is heard too.)
@@ -736,16 +772,22 @@ ${tabs(n, "read")}
 
   // The place is saved on this device at once (every quarter second at most while the lines go by) and again when the
   // page is hidden; the account copy follows (pushState, flushState).
-  let saveTimer = 0, saveAt = 0, unsaved = null;
+  // atY: the saved line's element (scroll layout). Its height on screen is kept beside the place, on this device only.
+  let saveTimer = 0, saveAt = 0, unsaved = null, atY = null;
   function savePlace() {
     clearTimeout(saveTimer); saveTimer = 0;
-    const p = unsaved; unsaved = null;
-    if (!p) return;
+    const p = unsaved, a = atY; unsaved = atY = null;
+    if (!p && !a) return;
     saveAt = performance.now();
-    const cur = store.get("pos", null);
-    let changed = false;
-    if ((p.deep || p.l > 1) && !(cur && cur.n === p.n && cur.l === p.l)) { store.set("pos", { n: p.n, l: p.l, t: Date.now() }); changed = true; }
-    if (p.l > readOf(p.n)) { store.set(`read:${p.n}`, p.l); changed = true; }
+    let cur = store.get("pos", null), changed = false;
+    if (p) {
+      if ((p.deep || p.l > 1) && !(cur && cur.n === p.n && cur.l === p.l)) { store.set("pos", cur = { n: p.n, l: p.l, t: Date.now() }); changed = true; }
+      if (p.l > readOf(p.n)) { store.set(`read:${p.n}`, p.l); changed = true; }
+    }
+    if (a && cur && cur.n === a.n && cur.l === a.l && a.el.isConnected) {
+      const y = Math.round(a.el.getBoundingClientRect().top);
+      if (cur.y !== y || cur.w !== innerWidth || cur.s !== tsi) store.set("pos", { ...cur, y, w: innerWidth, s: tsi });
+    }
     if (changed) pushState();
   }
   const leavePage = () => { savePlace(); flushState(); };
@@ -754,13 +796,20 @@ ${tabs(n, "read")}
   function track() {
     const r = reader;
     if (!r || !r.tops.length) return;
+    // The column has a new width (a turned phone, a dragged window) and the held line has not been put back yet: whoever
+    // notices first (the resize, a scroll, a late font) puts it back. Only then is there a new line to hold.
+    const col = r.els[0].closest("#poem"), cw = col ? col.offsetWidth : 0;
+    if (r.hold && r.cw && cw && cw !== r.cw) { r.cw = cw; return holdLine(r.hold); }
+    r.cw = cw;
     const y = scrollY + 110;
     let lo = 0, hi = r.tops.length - 1;
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (r.tops[mid] <= y) lo = mid; else hi = mid - 1; }
     r.hold = { el: r.els[lo], top: r.tops[lo] - scrollY };
     // At the very bottom of the page, the last line counts as read.
     const l = innerHeight + scrollY >= document.documentElement.scrollHeight - 4 ? r.total : lo + 1;
+    if (l === lo + 1 && !(bareBoot && untouched)) atY = { n: r.n, l, el: r.els[lo] };
     setLine(l, scrollY > 200);
+    if (atY && !saveTimer) saveTimer = setTimeout(savePlace, 250);
   }
   function setLine(l, deep) {
     const r = reader;
