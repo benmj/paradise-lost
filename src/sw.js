@@ -1,6 +1,6 @@
 // Offline copy of the app shell: serve from cache, refresh in the background.
-const CACHE = "pl-v22";
-const SHELL = ["./", "index.html", "styles.css", "art.js", "app.js", "chat.js", "notes.js", "data.js", "icon.svg", "manifest.webmanifest"];
+const CACHE = "pl-v23";
+const SHELL = ["./", "index.html", "styles.css", "art.js", "commands.js", "app.js", "chat.js", "notes.js", "data.js", "icon.svg", "manifest.webmanifest"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) => e.waitUntil(
   caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));

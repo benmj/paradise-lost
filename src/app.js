@@ -21,6 +21,29 @@
   };
 
   const book = (n) => PL.books[n - 1];
+  // ── opening where you left off ──
+  // A bare launch (home-screen icon, typed address) opens what was open last, at its saved line. A link to a place wins,
+  // "#/" is always the title page, and a first visit (nothing saved) gets the title page.
+  //   here: the last view opened (a hash), saved by route()      pos: the last line read, saved as the reader moves
+  const placeHash = (p) => `#/r/${p.n}${p.l > 1 ? `/${p.l}` : ""}`;
+  const bareBoot = location.hash === "";
+  const hereAtBoot = (() => { const h = store.get("here", null); return typeof h === "string" && /^#\/[\w/-]*$/.test(h) ? h : null; })();
+  // Until the reader touches something, a view opened by a bare launch saves nothing: landing is not reading,
+  // and a fresh time stamp would hide a newer place from another device.
+  let untouched = true;
+  ["pointerdown", "mousedown", "keydown", "wheel", "touchstart"].forEach((ev) => addEventListener(ev, () => { untouched = false; }, { capture: true, passive: true, once: true }));
+  setTimeout(() => { untouched = false; }, 5000);   // a scroll bar dragged with the mouse sends none of those
+  function resumeHash() {
+    const p = store.get("pos", null), ok = p && book(p.n) && p.l >= 1;
+    if (hereAtBoot === null) return ok ? placeHash(p) : "";
+    if (hereAtBoot === "#/") return "";
+    const m = /^#\/r\/(\d+)/.exec(hereAtBoot);
+    return m && ok && p.n === +m[1] ? placeHash(p) : hereAtBoot;
+  }
+  // resumeAt: the hash a bare launch was sent to. The reader puts that line back at the top of the reading area, where it was
+  // when it was saved (a link to a line lands lower, with a few lines above it).
+  let resumeAt = null;
+  if (bareBoot) { const h = resumeHash(); if (h) { history.replaceState(null, "", h); ss("inapp", ""); resumeAt = h; } }
   const guide = (n) => PL.guide[n] || PL.guide[String(n)];
   const person = (id) => PL.characters.find((c) => c.id === id);
   const ref = (n, a, b) => `${ROMAN[n]}.${a}${b && b !== a ? `–${b}` : ""}`;
@@ -55,9 +78,20 @@
     if (!(window.ME && window.ME.user)) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(() => {
+      pushTimer = 0;
       const st = localState();
       api("/api/state", { method: "PUT", body: JSON.stringify(st) }).then((r) => { if (r.ok) store.set("notes-s", st.nt); }).catch(() => {});
     }, 1500);
+  }
+  // Leaving the page (another app, a locked phone, a closed tab): a save that was waiting goes now.
+  // A request that outlives the page may carry 64 KB at most, so a large notebook is left out; a PUT without notes leaves the stored notes as they are.
+  function flushState() {
+    if (!pushTimer) return;
+    clearTimeout(pushTimer); pushTimer = 0;
+    const st = localState();
+    let body = JSON.stringify(st), whole = true;
+    if (new TextEncoder().encode(body).length > 56000) { whole = false; body = JSON.stringify({ pos: st.pos, read: st.read }); }
+    api("/api/state", { method: "PUT", body, keepalive: true }).then((r) => { if (r.ok && whole) store.set("notes-s", st.nt); }).catch(() => {});
   }
   async function loadAccount() {
     let me;
@@ -74,7 +108,8 @@
       const s = await (await api("/api/state")).json();
       const mine = store.get("pos", null);
       for (let n = 1; n <= 12; n++) if ((s.read || {})[n] > store.get(`read:${n}`, 0)) store.set(`read:${n}`, s.read[n]);
-      if (s.pos && (!mine || (s.t || 0) > (mine.t || 0))) store.set("pos", { ...s.pos, t: s.t || Date.now() });
+      const newer = !!(s.pos && book(s.pos.n) && (!mine || (s.t || 0) > (mine.t || 0)));
+      if (newer) store.set("pos", { ...s.pos, t: s.t || Date.now() });
       // Notes: the server's copy wins when only it changed since the last sync, both are merged when both changed.
       const synced = store.get("notes-s", 0), theirs = s.nt || 0;
       if (Array.isArray(s.notes) && theirs > synced) {
@@ -82,7 +117,14 @@
         else { NOTES.replace(s.notes, theirs); store.set("notes-s", theirs); }
       }
       pushState();
-      if (location.hash === "" || location.hash === "#/") route();
+      // A bare launch into the text (or a first launch on this device) that the reader has not touched yet follows the
+      // account to a newer place read on another device. Left on the title page or a guide page, it stays there.
+      const cur = reader ? { n: reader.n, l: reader.target } : null;
+      if (newer && bareBoot && untouched && (cur || hereAtBoot === null) && !(cur && cur.n === s.pos.n && cur.l === s.pos.l)) {
+        history.replaceState(null, "", resumeAt = placeHash(s.pos));
+        route();
+        say(`Your latest place · ${ref(s.pos.n, s.pos.l)}`);
+      } else if (location.hash === "" || location.hash === "#/") route();
     } catch {}
   }
   $("#acct").addEventListener("click", () => { location.hash = "#/me"; });
@@ -99,11 +141,24 @@
     const b = $("#textsize"); b.setAttribute("aria-label", `Text size: ${TSN[tsi]}`); b.title = `Text size: ${TSN[tsi]}`;
   };
   applyTs();
-  function setTs(i, quiet) {
+  // A short status line in the pill under the top bar (the dictionary's hint lives there too).
+  function say(text) {
+    const h = $("#dict-hint");
+    h.textContent = text; h.hidden = false;
+    clearTimeout(h._t); h._t = setTimeout(() => { h.hidden = true; h.textContent = "Dictionary on · tap a word"; }, 1400);
+  }
+  // keep: { hold, line } from a pinch, the line under the fingers. Without it the line at the top of the reading area stays put.
+  function setTs(i, quiet, keep) {
+    i = Math.min(TS.length - 1, Math.max(0, i));
+    if (i === tsi) return;
+    const r = reader;
+    const hold = r && !r.paged ? (keep && keep.hold) || lineAt(110) : null;
+    const line = r && r.paged ? (keep && keep.line) || r.anchor || r.lastL || r.target : 0;
     tsi = i;
     store.set("ts", tsi); applyTs();
-    if (!quiet) { const h = $("#dict-hint"); h.textContent = `Text size: ${TSN[tsi]}`; h.hidden = false; clearTimeout(h._t); h._t = setTimeout(() => { h.hidden = true; h.textContent = "Dictionary on · tap a word"; }, 1400); }
-    requestAnimationFrame(() => { if (reader) { reader.paged ? route() : (measure(), track()); } });
+    if (!quiet) say(`Text size: ${TSN[tsi]}`);
+    if (!r) return;
+    if (r.paged) layoutPaged(line); else holdLine(hold);
   }
   const curTheme = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   function setTheme(t) { store.set("theme", t); applyTheme(t); $("#theme").title = `Theme: ${t}`; }
@@ -130,6 +185,8 @@
     }
     const sg = $("#signin"), ac = $("#acct");
     if (!sg.hidden) h += `<a class="mp-link" href="${sg.getAttribute("href")}">Sign in</a>`;
+    // With a keyboard (a wide window and a mouse or trackpad), the menu also leads to the key list.
+    if (window.COMMANDS && matchMedia("(min-width: 1200px) and (pointer: fine)").matches) h +=`<button type="button" class="mp-link" data-k="keys">Keyboard shortcuts</button>`;
     h += `<a class="mp-link" href="#/credits">Credits and copyright</a><a class="mp-link" href="#/privacy">Privacy</a>`;
     mp.innerHTML = h;
   }
@@ -150,6 +207,7 @@
     else if (k === "listen") listenBtn.click();
     else if (k === "dict") dictBtn.click();
     else if (k === "acct") { setMP(false); $("#acct").click(); return; }
+    else if (k === "keys") { setMP(false); COMMANDS.help(); return; }
     if (k === "listen" || k === "mode") { setMP(false); return; }
     buildMenu();
   });
@@ -191,13 +249,17 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !layoutMenu.hidden) { setMenu(false); layoutBtn.focus(); } });
   plainBtn.addEventListener("click", () => {
     const on = !document.body.classList.contains("plain");
+    // Notes and plates come and go above the reader: the line being read stays where it is.
+    const hold = reader && !reader.paged ? lineAt(110) : null;
     store.set("plain", on);
     setPlain(on);
     closeNote();
-    if (reader) requestAnimationFrame(() => (reader && reader.paged ? layoutPaged() : measure()));
+    if (!reader) return;
+    if (reader.paged) requestAnimationFrame(() => { if (reader && reader.paged) layoutPaged(); });
+    else holdLine(hold);
   });
 
-  // header peeks back on scroll up (principle 5)
+  // header peeks back on scroll up (principle 5). The reader's own corrections (holdLine) set lastY, so they never count as a scroll.
   let lastY = scrollY, ticking = false;
   addEventListener("scroll", () => {
     if (ticking) return;
@@ -568,7 +630,12 @@ ${tabs(n, "read")}
     });
     poem.addEventListener("click", (e) => {
       // Read-along open: a tap in the number margin of a line plays from there.
-      if (pl.open && pl.n === n && e.target.classList.contains("ln") && e.clientX > e.target.getBoundingClientRect().right - 30) { e.stopPropagation(); return plSeekLine(+e.target.dataset.l); }
+      if (pl.open && pl.n === n && e.target.classList.contains("ln") && e.clientX > e.target.getBoundingClientRect().right - 30) {
+        e.stopPropagation();
+        // The first tap after coming back to the page shows the top bar and does not move the reading.
+        if (wakeTap()) { header.classList.remove("hidden"); return; }
+        return plSeekLine(+e.target.dataset.l);
+      }
       if (dictLong) { dictLong = false; e.stopPropagation(); e.preventDefault(); return; }
       if (dictMode && !e.target.closest(".fam-mark")) {
         const hit = wordAtPoint(e.clientX, e.clientY), gl0 = e.target.closest(".gl");
@@ -592,7 +659,7 @@ ${tabs(n, "read")}
       if (at > 1) {
         const el = $(`#l-${at}`);
         if (el) {
-          el.scrollIntoView({ block: "start" });
+          land(el);
           el.classList.add("hit");
         }
       }
@@ -604,24 +671,93 @@ ${tabs(n, "read")}
     if (!reader) return;
     reader.tops = reader.els.map((el) => el.getBoundingClientRect().top + scrollY);
   }
-  addEventListener("resize", () => { if (reader && !reader.paged) { measure(); track(); } });
-  // Web fonts change line heights: once they load, land on the asked-for line again.
-  if (document.fonts) document.fonts.ready.then(() => {
+  // ── holding the place: the reader is anchored to a line, never to a scroll offset ──
+  // lineAt: the line at viewport height y (scroll layout) and where its top sits. holdLine puts that line back there
+  // after the text has reflowed (a new width, a new text size, notes shown or hidden).
+  function lineAt(y) {
+    const r = reader;
+    if (!r || r.paged || !r.els.length) return null;
+    measure();
+    const at = scrollY + y;
+    let lo = 0, hi = r.tops.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (r.tops[mid] <= at) lo = mid; else hi = mid - 1; }
+    return { el: r.els[lo], top: r.tops[lo] - scrollY };
+  }
+  function holdLine(a) {
+    const r = reader;
+    if (!r || r.paged) return;
+    if (a && a.el.isConnected) {
+      const d = a.el.getBoundingClientRect().top - a.top;
+      if (Math.abs(d) > 0.5) { scrollBy(0, d); lastY = scrollY; }
+    }
+    measure(); track();
+  }
+  // The line under a point, by number (page layouts turn to the page that holds it).
+  const lineNoAt = (x, y) => { const el = document.elementFromPoint(x, y); const ln = el && el.closest && el.closest(".ln"); return ln ? +ln.dataset.l : 0; };
+  let lastW = innerWidth;
+  const modeFor = (w) => { const pref = store.get("mode", "scroll"); return pref === "spread" && w < 820 ? "page" : pref; };
+  addEventListener("resize", () => {
+    const r = reader, w = innerWidth, wider = w !== lastW;
+    lastW = w;
+    if (!r) return;
+    // Two pages needs 820 px. Crossing that width (a dragged window, a turned or unfolded phone) changes layout at the same line.
+    if (modeFor(w) !== (r.spread ? "spread" : r.paged ? "page" : "scroll")) {
+      const l = r.anchor || r.lastL || r.target;
+      history.replaceState(null, "", placeHash({ n: r.n, l }));
+      return route();
+    }
+    if (r.paged) return;   // the page layouts lay themselves out again at their line (ResizeObserver, layoutPaged)
+    // A new width reflows the verse: go back to the line that was at the top. A new height alone (the phone's address bar) moves nothing.
+    if (wider) holdLine(r.hold); else { measure(); track(); }
+  });
+  // A link to a line lands it below a few lines of lead-in (the line's scroll margin). A resumed launch puts the line back at
+  // the top of the reading area, where it was when it was saved.
+  function land(el) {
+    el.scrollIntoView({ block: "start" });
+    if (resumeAt === location.hash) scrollBy(0, el.getBoundingClientRect().top - 104);
+  }
+  // Web fonts change where lines wrap: when they arrive, land on the asked-for line again, unless the reader has moved since.
+  // (fonts.ready can settle before the first font is asked for, so each finished batch is heard too.)
+  addEventListener("wheel", () => { if (reader) reader.moved = true; }, { passive: true, capture: true });
+  addEventListener("touchmove", () => { if (reader) reader.moved = true; }, { passive: true, capture: true });
+  addEventListener("keydown", () => { if (reader) reader.moved = true; }, true);
+  const fontsIn = () => {
     if (!reader) return;
     if (reader.paged) return layoutPaged();
     measure();
-    const el = reader.target > 1 && performance.now() - reader.t0 < 4000 && $(`#l-${reader.target}`);
-    if (el) { el.scrollIntoView({ block: "start" }); measure(); }
+    const el = reader.target > 1 && !reader.moved && performance.now() - reader.t0 < 4000 && $(`#l-${reader.target}`);
+    if (el) { land(el); measure(); }
     track();
-  });
+  };
+  if (document.fonts) {
+    document.fonts.ready.then(fontsIn);
+    if (document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", fontsIn);
+  }
 
-  let saveTimer = 0;
+  // The place is saved on this device at once (every quarter second at most while the lines go by) and again when the
+  // page is hidden; the account copy follows (pushState, flushState).
+  let saveTimer = 0, saveAt = 0, unsaved = null;
+  function savePlace() {
+    clearTimeout(saveTimer); saveTimer = 0;
+    const p = unsaved; unsaved = null;
+    if (!p) return;
+    saveAt = performance.now();
+    const cur = store.get("pos", null);
+    let changed = false;
+    if ((p.deep || p.l > 1) && !(cur && cur.n === p.n && cur.l === p.l)) { store.set("pos", { n: p.n, l: p.l, t: Date.now() }); changed = true; }
+    if (p.l > readOf(p.n)) { store.set(`read:${p.n}`, p.l); changed = true; }
+    if (changed) pushState();
+  }
+  const leavePage = () => { savePlace(); flushState(); };
+  document.addEventListener("visibilitychange", () => { if (document.hidden) leavePage(); });
+  addEventListener("pagehide", leavePage);
   function track() {
     const r = reader;
     if (!r || !r.tops.length) return;
     const y = scrollY + 110;
     let lo = 0, hi = r.tops.length - 1;
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (r.tops[mid] <= y) lo = mid; else hi = mid - 1; }
+    r.hold = { el: r.els[lo], top: r.tops[lo] - scrollY };
     // At the very bottom of the page, the last line counts as read.
     const l = innerHeight + scrollY >= document.documentElement.scrollHeight - 4 ? r.total : lo + 1;
     setLine(l, scrollY > 200);
@@ -634,13 +770,10 @@ ${tabs(n, "read")}
     titleEl.innerHTML = `<i>${ROMAN[r.n]}</i> · ${esc(sec && deep ? sec.title : r.g.title)}`;
     progress.style.width = `${(l / r.total) * 100}%`;
     CHAT.update({ l }, `Book ${ROMAN[r.n]} · line ${l}`);
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      if (!reader || reader.n !== r.n) return;
-      if (deep || l > 1) store.set("pos", { n: r.n, l, t: Date.now() });
-      if (l > readOf(r.n)) store.set(`read:${r.n}`, l);
-      pushState();
-    }, 400);
+    if (bareBoot && untouched) return;   // a launch that only landed here has not moved the place
+    unsaved = { n: r.n, l, deep };
+    if (performance.now() - saveAt > 250) savePlace();
+    else if (!saveTimer) saveTimer = setTimeout(savePlace, 250);
   }
 
 
@@ -653,9 +786,11 @@ ${tabs(n, "read")}
     r.cur = 0; r.stride = 1; r.pages = 1; r.lefts = [];
     r.prev.addEventListener("click", () => turn(-1));
     r.next.addEventListener("click", () => turn(1));
-    let x0 = 0, y0 = 0;
-    r.stage.addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+    // A swipe turns the page. Two fingers are a pinch (text size), never a swipe.
+    let x0 = 0, y0 = 0, two = false;
+    r.stage.addEventListener("touchstart", (e) => { if (e.touches.length > 1) two = true; else { two = false; x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; } }, { passive: true });
     r.stage.addEventListener("touchend", (e) => {
+      if (two) return;
       const t = e.changedTouches[0], dx = t.clientX - x0, dy = t.clientY - y0;
       if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.6) turn(dx < 0 ? 1 : -1);
     }, { passive: true });
@@ -673,7 +808,7 @@ ${tabs(n, "read")}
       addEventListener("keydown", (e) => {
         const q = reader;
         if (!q || !q.paged || e.altKey || e.ctrlKey || e.metaKey) return;
-        if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.body.classList.contains("chat-sheet")) return;
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.body.classList.contains("chat-sheet") || document.querySelector("dialog[open]")) return;
         const k = e.key;
         if (k === "ArrowRight" || k === "PageDown" || (k === " " && !e.shiftKey)) { e.preventDefault(); turn(1); }
         else if (k === "ArrowLeft" || k === "PageUp" || (k === " " && e.shiftKey)) { e.preventDefault(); turn(-1); }
@@ -699,8 +834,9 @@ ${tabs(n, "read")}
     const title = line <= 1 && r.cur === 0;
     scrollTo(0, 0);
     const top = r.stage.getBoundingClientRect().top;
+    // On a short screen (a phone held sideways) the page gives up its 280 px floor, so the page buttons stay on screen.
     const reserve = (innerWidth < 820 ? 78 : 22) + (pl.open ? pl.h : 0);
-    const h = Math.max(280, Math.floor(innerHeight - top - 54 - reserve));
+    const h = Math.max(innerHeight < 520 ? 120 : 280, Math.floor(innerHeight - top - 54 - reserve));
     r.stage.style.height = h + "px";
     r.paper.style.setProperty("--sh", h + "px");
     const W = r.stage.clientWidth, gap = r.spread ? Math.max(56, Math.min(96, Math.round(W * 0.07))) : 40;
@@ -1159,6 +1295,7 @@ ${tabs(n, "read")}
       stop(); x0 = e.clientX; y0 = e.clientY;
       timer = setTimeout(() => {
         timer = 0;
+        if (tp) return;   // two fingers down: a pinch, not a press
         const h = wordAtPoint(x0, y0);
         if (!h) return;
         dictLong = true;
@@ -1350,21 +1487,23 @@ ${by.map((xs, n) => xs ? `<section class="block">${head(`Book ${ROMAN[n]} · ${e
 <button type="button" class="chip" id="me-del">Delete my account</button></div>
 <p class="sec-note" style="text-align:center">Clearing reading data resets your place and progress and keeps your footnotes. Deleting your account removes everything.</p></div>`;
     $("#me-key").addEventListener("click", () => { window.PLKey.set(""); $("#me-key").hidden = true; });
-    $("#me-out").addEventListener("click", async () => { await api("/auth/logout", { method: "POST" }).catch(() => {}); location.href = "/"; });
+    // Signing out (or deleting the account) goes to the title page, not back into the text.
+    $("#me-out").addEventListener("click", async () => { await api("/auth/logout", { method: "POST" }).catch(() => {}); store.set("here", "#/"); location.href = "/"; });
     const twice = (id, label, fn) => $(id).addEventListener("click", async () => {
       const el = $(id);
       if (el.dataset.sure !== "1") { el.dataset.sure = "1"; el.textContent = "Tap again to confirm"; return; }
       await fn(); });
     twice("#me-clear", "Clear reading data", async () => {
-      clearTimeout(pushTimer);
+      clearTimeout(pushTimer); pushTimer = 0; unsaved = null;
       for (let n = 1; n <= 12; n++) { try { localStorage.removeItem(`read:${n}`); } catch {} }
-      try { localStorage.removeItem("pos"); } catch {}
+      try { localStorage.removeItem("pos"); localStorage.removeItem("here"); } catch {}
       await api("/api/state/clear-reading", { method: "POST" }).catch(() => {});
       location.hash = "#/"; location.reload();
     });
     twice("#me-del", "Delete my account", async () => {
       await api("/api/account/delete", { method: "POST" }).catch(() => {});
-      NOTES.clear(); clearTimeout(pushTimer);
+      NOTES.clear(); clearTimeout(pushTimer); pushTimer = 0; unsaved = null;
+      store.set("here", "#/");
       try { localStorage.removeItem("notes-s"); } catch {}
       location.href = "/";
     });
@@ -1435,6 +1574,10 @@ ${by.map((xs, n) => xs ? `<section class="block">${head(`Book ${ROMAN[n]} · ${e
     else if (parts[0] === "admin") adminView();
     else if (parts[0] === "me") meView();
     else notFound();
+    // The view a bare launch comes back to (the account, admin and small-print pages are not places in the book).
+    if (!parts.length || ["b", "r", "people", "listen", "plates", "notes"].includes(parts[0])) store.set("here", `#/${parts.join("/")}`);
+    // In the text a pinch changes the text size; the browser's own page zoom is kept out of it (styles.css, html.reading).
+    document.documentElement.classList.toggle("reading", !!reader);
     scrollTo(0, 0);
     if (after) requestAnimationFrame(after);
     if (pl.open) requestAnimationFrame(() => requestAnimationFrame(plRebind));
@@ -1450,6 +1593,7 @@ ${by.map((xs, n) => xs ? `<section class="block">${head(`Book ${ROMAN[n]} · ${e
     li.src = "art/hi/" + pid(x) + ".jpg";
     $("#lb-img").alt = img.alt;
     $("#lb-cap").innerHTML = pcap(x);
+    zoomFit(false);
     lb.showModal();
   }
   document.addEventListener("click", (e) => {
@@ -1459,12 +1603,243 @@ ${by.map((xs, n) => xs ? `<section class="block">${head(`Book ${ROMAN[n]} · ${e
   document.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.matches && e.target.matches(".dore-img:not(.nolb)")) openPlate(e.target);
   });
-  if (lb) {
-    lb.addEventListener("click", (e) => { if (!e.target.closest("a")) lb.close(); });
-    $("#lb-close").addEventListener("click", () => lb.close());
-    lb.addEventListener("click", (e) => { if (e.target.closest("a")) lb.close(); });
+  // ── pinch ──
+  // A gentle pinch: nothing happens until the fingers have moved a few percent (dead), and then the size follows them at
+  // less than one to one (pow). r is the fingers' distance now over their distance at the start.
+  const gap = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY) || 1;
+  const soft = (r, dead, pow) => { const l = Math.log(r), a = Math.abs(l) - dead; return a <= 0 ? 1 : Math.exp(Math.sign(l) * a * pow); };
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  // The browser's own page zoom is left alone once it is in use, so the reader can always pinch back out of it.
+  const pageZoomed = () => ((window.visualViewport && visualViewport.scale) || 1) > 1.02;
+  if (window.visualViewport) visualViewport.addEventListener("resize", () => document.documentElement.classList.toggle("vz", pageZoomed()));
+
+  // The enlarged plate: a pinch or ctrl + wheel zooms about the fingers or the pointer, one finger or the mouse drags it,
+  // a tap or click on a zoomed plate goes back to fit. Fit is the size it opens at; MAXZ times that is the most.
+  const lbImg = $("#lb-img"), MAXZ = 4;
+  const zm = { z: 1, x: 0, y: 0 };
+  let zg = null, zSkip = 0, zSettle = 0;
+  function zoomDraw(glide) {
+    lbImg.style.transition = glide && !reduce ? "transform .22s ease" : "none";
+    lbImg.style.transform = zm.z === 1 && !zm.x && !zm.y ? "" : `translate(${zm.x}px, ${zm.y}px) scale(${zm.z})`;
+    lb.classList.toggle("zoomed", zm.z > 1.02);
   }
-  addEventListener("hashchange", () => { ss("inapp", "1"); route(); });
+  function zoomFit(glide) { zm.z = 1; zm.x = 0; zm.y = 0; zoomDraw(glide); }
+  // Where the plate sits before any zoom: its centre and size in the window (from the layout, so a glide in progress does not skew it).
+  function zoomBox() { const w = lbImg.offsetWidth, h = lbImg.offsetHeight; return { cx: lb.clientLeft + lbImg.offsetLeft + w / 2, cy: lb.clientTop + lbImg.offsetTop + h / 2, w, h }; }
+  // A zoomed plate cannot be dragged off its edge; one that fits the window stays in the middle of it.
+  function zoomBound() {
+    const b = zoomBox(), w = b.w * zm.z, h = b.h * zm.z, W = lb.clientWidth, H = lb.clientHeight;
+    zm.x = w <= W ? (zm.z > 1 ? W / 2 - b.cx : 0) : clamp(zm.x, W - b.cx - w / 2, w / 2 - b.cx);
+    zm.y = h <= H ? (zm.z > 1 ? clamp(zm.y, h / 2 - b.cy, H - b.cy - h / 2) : 0) : clamp(zm.y, H - b.cy - h / 2, h / 2 - b.cy);
+  }
+  function zoomAbout(px, py, z) {
+    const b = zoomBox(), k = z / zm.z;
+    zm.x = px - b.cx - k * (px - b.cx - zm.x);
+    zm.y = py - b.cy - k * (py - b.cy - zm.y);
+    zm.z = z;
+  }
+  // Letting go: under 1.05 it settles to fit, over the limit it comes back to the limit.
+  function zoomRest(px, py) {
+    if (zm.z < 1.05) return zoomFit(true);
+    if (zm.z > MAXZ) zoomAbout(px, py, MAXZ);
+    zoomBound(); zoomDraw(true);
+  }
+  function zoomStep(k) {
+    const z = clamp(zm.z * k, 1, MAXZ);
+    if (z <= 1.02) return zoomFit(true);
+    zoomAbout(lb.clientWidth / 2, lb.clientHeight / 2, z); zoomBound(); zoomDraw(true);
+  }
+  if (lb) {
+    lb.addEventListener("touchstart", (e) => {
+      const t = e.touches;
+      if (t.length === 2) zg = { d: gap(t), z: zm.z, mx: (t[0].clientX + t[1].clientX) / 2, my: (t[0].clientY + t[1].clientY) / 2, moved: true };
+      else if (t.length === 1 && zm.z > 1.02) zg = { pan: true, mx: t[0].clientX, my: t[0].clientY, moved: false };
+    }, { passive: true });
+    lb.addEventListener("touchmove", (e) => {
+      if (!e.target.closest("a")) e.preventDefault();   // the page behind never scrolls or zooms
+      const t = e.touches;
+      if (!zg) return;
+      if (t.length === 2 && zg.d) {
+        const mx = (t[0].clientX + t[1].clientX) / 2, my = (t[0].clientY + t[1].clientY) / 2;
+        zm.x += mx - zg.mx; zm.y += my - zg.my; zg.mx = mx; zg.my = my;
+        zoomAbout(mx, my, clamp(zg.z * soft(gap(t) / zg.d, 0.03, 0.85), 0.8, MAXZ * 1.15));
+        zoomDraw(false);
+      } else if (t.length === 1 && zg.pan) {
+        const dx = t[0].clientX - zg.mx, dy = t[0].clientY - zg.my;
+        if (Math.abs(dx) + Math.abs(dy) > 3) zg.moved = true;
+        zm.x += dx; zm.y += dy; zg.mx = t[0].clientX; zg.my = t[0].clientY;
+        zoomBound(); zoomDraw(false);
+      }
+    }, { passive: false });
+    const zoomUp = (e) => {
+      if (!zg) return;
+      if (e.touches.length === 1 && zg.d) { zg = { pan: true, mx: e.touches[0].clientX, my: e.touches[0].clientY, moved: true }; return; }
+      if (e.touches.length) return;
+      if (zg.moved) zSkip = performance.now();
+      const { mx, my } = zg;
+      zg = null;
+      zoomRest(mx, my);
+    };
+    lb.addEventListener("touchend", zoomUp);
+    lb.addEventListener("touchcancel", zoomUp);
+    // Safari's own pinch gesture: never the page (the touches above do the zooming; on a Mac trackpad the gesture does).
+    let gz = 0;
+    lb.addEventListener("gesturestart", (e) => { e.preventDefault(); gz = zm.z; });
+    lb.addEventListener("gesturechange", (e) => { e.preventDefault(); if (zg || !gz) return; zoomAbout(e.clientX, e.clientY, clamp(gz * soft(e.scale, 0.03, 0.85), 0.8, MAXZ * 1.15)); zoomDraw(false); });
+    lb.addEventListener("gestureend", (e) => { if (!zg && gz) zoomRest(e.clientX, e.clientY); gz = 0; });
+    lb.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (e.ctrlKey) {
+        zoomAbout(e.clientX, e.clientY, clamp(zm.z * Math.exp(-clamp(e.deltaY, -30, 30) * 0.009), 0.8, MAXZ * 1.15));
+        zoomDraw(false);
+        clearTimeout(zSettle); zSettle = setTimeout(() => zoomRest(e.clientX, e.clientY), 180);
+      } else if (zm.z > 1.02) { zm.x -= e.deltaX; zm.y -= e.deltaY; zoomBound(); zoomDraw(false); }
+    }, { passive: false });
+    // The mouse drags a zoomed plate.
+    let md = null;
+    lbImg.addEventListener("pointerdown", (e) => { if (e.pointerType === "mouse" && e.button === 0 && zm.z > 1.02) { md = { x: e.clientX, y: e.clientY, moved: false }; lbImg.setPointerCapture(e.pointerId); e.preventDefault(); } });
+    lbImg.addEventListener("pointermove", (e) => {
+      if (!md) return;
+      const dx = e.clientX - md.x, dy = e.clientY - md.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) md.moved = true;
+      zm.x += dx; zm.y += dy; md.x = e.clientX; md.y = e.clientY;
+      zoomBound(); zoomDraw(false);
+    });
+    const mouseUp = () => { if (md && md.moved) zSkip = performance.now(); md = null; };
+    lbImg.addEventListener("pointerup", mouseUp);
+    lbImg.addEventListener("pointercancel", mouseUp);
+    lbImg.addEventListener("dragstart", (e) => e.preventDefault());
+    lb.addEventListener("keydown", (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomStep(1.5); }
+      else if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomStep(1 / 1.5); }
+      else if (e.key === "0") { e.preventDefault(); zoomFit(true); }
+    });
+    lb.addEventListener("click", (e) => {
+      if (e.target.closest("a, #lb-close")) return lb.close();
+      if (performance.now() - zSkip < 400) return;        // the end of a pinch or a drag is not a tap
+      if (zm.z > 1.02) return zoomFit(true);              // zoomed: back to fit
+      lb.close();
+    });
+    lb.addEventListener("close", () => { zg = null; md = null; zoomFit(false); });
+  }
+
+  // Text size, in the text: a pinch (or ctrl + wheel on a trackpad) steps through the five sizes and keeps the line under
+  // the fingers where it is. Gentle: one step needs the fingers about a fifth further apart, the next step half again.
+  function stepFor(scale) {
+    let best = tsi, bd = Infinity;
+    TS.forEach((v, i) => { const d = Math.abs(Math.log(scale / v)) - (i === tsi ? 0.03 : 0); if (d < bd) { bd = d; best = i; } });
+    return best;
+  }
+  const pinchable = (t) => reader && !pageZoomed() && !(t && t.closest && t.closest(".chat, .note-card, .player, .menu-panel, dialog"));
+  const keepAt = (x, y) => ({ hold: reader && !reader.paged ? lineAt(y) : null, line: lineNoAt(x, y) });
+  let tp = null;
+  addEventListener("touchstart", (e) => {
+    const t = e.touches;
+    if (t.length !== 2 || !pinchable(e.target)) { tp = null; return; }
+    tp = { d: gap(t), base: TS[tsi], ...keepAt((t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2) };
+  }, { passive: true });
+  addEventListener("touchmove", (e) => {
+    if (!tp || e.touches.length !== 2) return;
+    if (e.cancelable) e.preventDefault();   // ours, not the browser's page zoom or scroll
+    const i = stepFor(tp.base * soft(gap(e.touches) / tp.d, 0.08, 0.6));
+    if (i !== tsi) setTs(i, false, tp);
+  }, { passive: false });
+  const pinchEnd = (e) => { if (tp && e.touches.length < 2) tp = null; };
+  addEventListener("touchend", pinchEnd);
+  addEventListener("touchcancel", pinchEnd);
+  // Safari: its pinch gesture never zooms the page under the text; on a Mac trackpad (no touches) it sets the size.
+  let gp = null;
+  addEventListener("gesturestart", (e) => { if (!pinchable(e.target)) return; e.preventDefault(); gp = tp ? null : { base: TS[tsi], ...keepAt(e.clientX, e.clientY) }; });
+  addEventListener("gesturechange", (e) => {
+    if (!pinchable(e.target)) return;
+    e.preventDefault();
+    if (!gp || tp) return;
+    const i = stepFor(gp.base * soft(e.scale, 0.08, 0.6));
+    if (i !== tsi) setTs(i, false, gp);
+  });
+  addEventListener("gestureend", () => { gp = null; });
+  // ctrl + wheel is a trackpad pinch (and ctrl with a mouse wheel): the same steps, one notch of a wheel at most one step.
+  let wz = null;
+  addEventListener("wheel", (e) => {
+    if (!e.ctrlKey || (lb && lb.open) || !pinchable(e.target)) return;   // elsewhere the browser zooms as usual
+    e.preventDefault();
+    const now = performance.now();
+    if (!wz || now - wz.t > 300) wz = { raw: 1, base: TS[tsi], ...keepAt(e.clientX, e.clientY) };
+    wz.t = now;
+    wz.raw *= Math.exp(-clamp(e.deltaY, -30, 30) * 0.007);
+    const i = stepFor(wz.base * soft(wz.raw, 0.08, 0.6));
+    if (i !== tsi) setTs(i, false, wz);
+  }, { passive: false });
+
+  // ── the first tap after coming back ──
+  // For 20 s after the page returns from the background, a tap that would move the reading (a line's margin, with the
+  // read-along open) shows the top bar instead. Any click or key ends the wait; a mouse is never held back.
+  const WAKE = 20000;
+  let wake = performance.now(), lastPointer = "";
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) wake = performance.now(); });
+  addEventListener("pageshow", (e) => { if (e.persisted) wake = performance.now(); });
+  addEventListener("pointerdown", (e) => { lastPointer = e.pointerType; }, true);
+  addEventListener("click", () => setTimeout(() => { wake = 0; }), true);
+  addEventListener("keydown", () => { wake = 0; }, true);
+  const wakeTap = () => wake > 0 && performance.now() - wake < WAKE && lastPointer !== "mouse";
+
+  // ── keys: the command menu (⌘K) and the key help (?) share one list (commands.js) ──
+  function commands() {
+    const r = reader, out = [];
+    const add = (group, label, run, o) => out.push({ group, label, run, ...(o || {}) });
+    const go = (h) => () => { location.hash = h; };
+    if (r) {
+      if (r.paged) {
+        add("Reading", "Next page", () => turn(1), { show: "→ or space" });
+        add("Reading", "Previous page", () => turn(-1), { show: "← or ⇧ space" });
+        add("Reading", "First page", () => goPage(0), { show: "home" });
+        add("Reading", "Last page", () => goPage(r.pages - 1), { show: "end" });
+      }
+      add("Reading", "Larger text", () => setTs(tsi + 1), { key: "+", keys: ["="], words: "bigger size zoom in" });
+      add("Reading", "Smaller text", () => setTs(tsi - 1), { key: "-", words: "size zoom out" });
+      const mode = r.spread ? "spread" : r.paged ? "page" : "scroll";
+      [["scroll", "Scroll"], ["page", "Page"], ...(innerWidth >= 820 ? [["spread", "Two pages"]] : [])].forEach(([v, t]) => {
+        if (v !== mode) add("Reading", `Layout: ${t}`, () => { const b = layoutMenu.querySelector(`[data-mode="${v}"]`); if (b) b.click(); }, { words: "view columns book" });
+      });
+      add("Reading", document.body.classList.contains("plain") ? "Show the notes" : "Plain text: hide the notes", () => plainBtn.click(), { key: "p" });
+      add("Reading", dictMode ? "Dictionary off" : "Dictionary: tap any word", () => dictBtn.click(), { key: "d", words: "meaning etymology define" });
+      if (!listenBtn.hidden) add("Reading", pl.open ? "Close the read-along" : "Read-along: listen and follow the words", () => listenBtn.click(), { key: "l", words: "audio play" });
+      add("Reading", `Guide to Book ${ROMAN[r.n]}`, go(`#/b/${r.n}`), { key: "g" });
+      if (r.n < 12) add("Reading", `Next book: ${ROMAN[r.n + 1]}`, go(`#/r/${r.n + 1}`), { key: "]" });
+      if (r.n > 1) add("Reading", `Previous book: ${ROMAN[r.n - 1]}`, go(`#/r/${r.n - 1}`), { key: "[" });
+    }
+    add("Go to", "Title page and the twelve books", go("#/"), { key: "h", words: "home contents" });
+    const pos = store.get("pos", null);
+    if (pos && book(pos.n) && !r) add("Go to", `Continue reading: Book ${ROMAN[pos.n]}, line ${pos.l}`, go(placeHash(pos)), { key: "c", words: "resume" });
+    if (PLATES.length) add("Go to", "Doré’s plates", go("#/plates"), { words: "art engravings pictures" });
+    add("Go to", "Characters", go("#/people"), { words: "people" });
+    add("Go to", "Listen", go("#/listen"), { words: "audio recordings" });
+    add("Go to", "Your notes", go("#/notes"), { words: "footnotes" });
+    PL.books.forEach((b) => {
+      const g = guide(b.n), t = g ? g.title : "";
+      add("Books", `Read Book ${ROMAN[b.n]}: ${t}`, go(`#/r/${b.n}${readOf(b.n) > 20 ? `/${readOf(b.n)}` : ""}`), { quiet: true, words: `${b.n}` });
+      add("Books", `Guide to Book ${ROMAN[b.n]}: ${t}`, go(`#/b/${b.n}`), { quiet: true, words: `${b.n}` });
+    });
+    const fab = $("#ask-fab"), chat = $("#chat");
+    if ((fab && !fab.hidden) || (chat && !chat.hidden)) add("Ask", "Ask the Reader", () => { CHAT.open(); const i = $("#chat-input"); if (i) i.focus(); }, { key: "a", words: "chat question" });
+    add("Appearance", "Theme: light, dark or dim", () => $("#theme").click(), { key: "t", words: "night colours colors" });
+    add("Help", "Keyboard shortcuts", () => COMMANDS.help(), { key: "?" });
+    return out;
+  }
+  // Typed in the menu: a line number ("240") in the open book, or book and line ("4.240", "iv 240").
+  function commandFor(q) {
+    const m = /^(?:(\d{1,2}|[ivx]{1,4})\s*[.,:\s]\s*)?(\d{1,5})$/i.exec(q.trim());
+    if (!m) return null;
+    const n = m[1] ? (/^\d+$/.test(m[1]) ? +m[1] : ROMAN.indexOf(m[1].toUpperCase())) : reader ? reader.n : 0;
+    const b = n > 0 && book(n);
+    if (!b) return null;
+    const l = clamp(+m[2], 1, b.lines.length);
+    return { group: "Go to", label: `Book ${ROMAN[n]}, line ${l}`, run: () => { location.hash = `#/r/${n}/${l}`; } };
+  }
+  if (window.COMMANDS) COMMANDS.init(commands, commandFor);   // absent only for a moment, when an old cached page meets this script
+
+  addEventListener("hashchange", () => { ss("inapp", "1"); resumeAt = null; route(); });
   route();
   loadAccount();
 

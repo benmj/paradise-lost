@@ -5,11 +5,12 @@
   - One page app (plain HTML, CSS and JS) in a restrained Doré-inspired print look: all fifty of Gustave Doré's 1866 engravings placed at their lines, IM Fell and EB Garamond, crimson accents.
   - For each book: a **Guide** (argument, setting, sections, people), **Read** (the full text with glosses, famous passages and line numbers) and **Listen** (YouTube recitations and audiobooks).
   - **Three ways to read:** Scroll, Page (one book-style page at a time) and Two pages (a spread with a spine, on screens 820 px and wider). Turn pages with the arrows, space, swipe or the buttons; the layout and your place carry over when you switch.
+  - **Opens where you left off:** the bare address (or the home-screen icon) opens the last page you had open, at your line. See "Reading controls".
   - **Read-along:** a Listen button in the Read view plays the LibriVox reading inline and lights the word being read. See "Read-along".
   - **Ask the Reader**: the only AI in the app, a chat about the passage you have open. `server.mjs` builds the context from the poem and streams the reply from the Anthropic API.
   - **Dictionary:** an online dictionary with etymology. Tap any word (Dictionary button in the Read bar, or press and hold) for Milton's sense first, then Wiktionary senses ranked "In Milton's day" before "Today". See "Dictionary".
   - **Reader's notebook:** line citations in an answer become curated footnotes, marked in the poem and collected at `#/notes`. No extra AI calls. See "Notes".
-  - **Accounts** (public mode): Google sign-in, SQLite for users, reading place and usage. Reading needs no account; a saved place needs sign-in.
+  - **Accounts** (public mode): Google sign-in, SQLite for users, reading place and usage. Reading needs no account. The place is kept on the device; signed in, it also follows the account to other devices.
   - **Everything else is free and open to the public:** the guide, text, glosses, plates and listening list use no AI and need no account. Only chat is limited (own key, or the host's allowlist).
   - **Who pays for chat:** readers bring their own Anthropic API key (kept in their browser, sent per question, never stored). Only an allowlist and the admins use the host's key, capped per user per day and per month.
   - One Node process with no npm dependencies (Node 22.5+, Python 3 to build).
@@ -58,7 +59,7 @@ Applies to the hosted key only (allowlist and admins); readers using their own k
 | `data/characters.json` | 22 people of the poem, with first appearance and a key passage |
 | `data/audio/book-NN.json` | Read-along word timings per book, from `scripts/align.py`; copied to `dist/audio/` |
 | `data/listen.json` | YouTube recitations, LibriVox readings and recommended audiobooks |
-| `src/` | The app: `index.html`, `app.js` (routes, reader, account), `chat.js`, `notes.js` (footnote capture, curation, export), `art.js` (SVG fallback art), `styles.css`, service worker, icons |
+| `src/` | The app: `index.html`, `app.js` (routes, reader, account), `commands.js` (command menu and key list), `chat.js`, `notes.js` (footnote capture, curation, export), `art.js` (SVG fallback art), `styles.css`, service worker, icons |
 | `art/web/NN.jpg`, `art/hi/NN.jpg`, `art/plates.json` | Doré's fifty plates (720 px copies for the page, full-size crops in `hi/` from the Internet Archive Lovell scan, for big screens and enlarging) and each one's book, line, title and mapping confidence |
 | `lib/dict.mjs` | Dictionary lookup: Milton spellings, Wiktionary parse, sense ranking, cache |
 | `data/lexicon.json` | Curated Milton lexicon (354 entries), from `scripts/lexicon.py` |
@@ -69,6 +70,22 @@ Applies to the hosted key only (allowlist and admins); readers using their own k
 | `lib/db.mjs` | SQLite: users, state, usage |
 | `server.mjs` | Static files, `/auth/*`, `/api/*`, auth modes |
 | `deploy/` | Examples for a reverse proxy and systemd |
+
+## Reading controls
+
+- **Where it opens:**
+  - A first visit opens the title page.
+  - The bare address opens the page that was open last: the Read view at the saved line, a guide, the plates, the characters, the listening list or the notes. Left on the title page, it opens the title page.
+  - A link to a place (`#/r/4/240`) opens that place.
+  - The title page is one tap away (the title in the top bar, or `h`) and stays open until you leave it.
+- **Saving the place:** `localStorage` keys `pos` (book, line, time) and `here` (the page that was open). `pos` is written as lines pass, at most every 250 ms, and when the page is hidden. Opening the site saves nothing until you touch it.
+- **Account place:** signed in, the place goes to `/api/state` 1.5 s after it changes and at once when the page is hidden. A bare launch that lands in the text follows a newer place from another device and says so ("Your latest place · VII.300"). Left on the title page or a guide, it stays there and Continue has the newer place.
+- **Text size:** five sizes, from the menu, `+` and `-`, a two-finger pinch on the text, or a trackpad pinch (ctrl + wheel). A pinch moves one size at a time. The line under the fingers (or at the top of the view) stays where it is.
+- **Browser zoom:** in the Read view a pinch changes the text size and the browser's page zoom is not used. On other pages the browser's zoom works as usual. A page that is already zoomed can always be pinched back.
+- **Plates:** an enlarged plate zooms with a pinch, ctrl + wheel, `+` and `-`, up to 4×, around the point under the fingers, and pans by dragging. A tap (or `0`) goes back to fit; a tap at fit closes it.
+- **Resizing:** the line at the top of the view holds when the window width, the orientation or the text size changes, and when plain text is switched. Two pages needs 820 px; a narrower window shows one page at the same line.
+- **Keys** (laptop): `⌘K` or `Ctrl K` opens the command menu (pages, books, layout, theme; a line number or `4.240` goes there). `?` lists the keys. Arrows, space, Page Up/Down, Home and End turn pages in Page and Two pages. Escape closes. Bare keys do nothing while typing or with a dialog open.
+- **First tap after coming back:** with the read-along open, the first touch tap on a line in the 20 s after the page opens or returns from the background shows the top bar and does not seek. The next tap seeks. A mouse click always seeks.
 
 ## Notes
 
@@ -116,6 +133,7 @@ The Read view has a headphones button in the top bar. It opens a compact player 
 
 ## Routes
 
+- No hash: the page that was open last (see "Reading controls"); the home page on a first visit.
 - `#/`: home, with the twelve books and where you left off.
 - `#/b/N` and `#/b/N/listen`: a book's guide and its listening list.
 - `#/r/N/L`: read book N at line L (in Page and Two pages, the page that holds it). Tap a dotted word for its gloss and ❦ for a famous passage; either note card can hand the passage to Ask the Reader.

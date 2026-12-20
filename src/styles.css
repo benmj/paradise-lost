@@ -815,3 +815,57 @@ input, textarea, select { font-size: max(16px, 1em); }
 .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin: 8px 0 20px; text-align: center; }
 .stats b { display: block; font: 400 34px/1.1 var(--display); }
 .stats span { font-size: 14px; color: var(--ink-soft); }
+
+/* ── a phone held sideways: the bar, the page and the menu keep clear of the notch and the rounded corners ── */
+.topbar { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+main { padding-left: max(var(--gutter), env(safe-area-inset-left)); padding-right: max(var(--gutter), env(safe-area-inset-right)); }
+.menu-panel { right: max(8px, env(safe-area-inset-right)); max-height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 62px); }
+
+/* ── pinch ── */
+/* In the text a pinch sets the text size (app.js), so the browser's own page zoom is kept out of the page. Once the page
+   is zoomed anyway (html.vz), the browser's pinch works again, so the reader can always zoom back out. */
+html.reading main { touch-action: pan-x pan-y; }
+html.reading.vz main, html.reading.vz body.paged .stage { touch-action: auto; }
+/* The enlarged plate zooms and drags under the fingers (app.js); nothing behind it moves. */
+.lb { touch-action: none; overflow: hidden; overscroll-behavior: contain; }
+.lb img { position: relative; z-index: 1; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
+.lb.zoomed img { cursor: grab; }
+.lb.zoomed img:active { cursor: grabbing; }
+.lb .icon-btn { z-index: 2; }
+.lb.zoomed .icon-btn { background: rgba(10, 8, 6, .62); }
+
+/* ── command menu (⌘K) and key list (?), for a keyboard: the menu panel's paper, rule and small caps ── */
+.cmd {
+  width: min(560px, calc(100vw - 24px)); max-height: min(72dvh, 600px); margin: 11vh auto auto; padding: 0; overflow: hidden;
+  background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 12px 36px rgba(0,0,0,.28);
+}
+.cmd[open] { display: flex; flex-direction: column; }
+.cmd::backdrop { background: rgba(20, 14, 6, .32); }
+.cmd input {
+  flex: none; width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; color: var(--ink);
+  font: 400 19px/1.3 var(--body); padding: 16px 18px; outline: none;
+}
+.cmd input::placeholder { color: var(--ink-faint); font-style: italic; }
+.cmd-list { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 2px 8px 8px; }
+.cmd-list h2 { font: 400 12px/1 var(--caps); letter-spacing: .2em; text-transform: uppercase; color: var(--ink-soft); margin: 14px 10px 6px; }
+.cmd-list [role="option"] { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 17px; line-height: 1.3; }
+.cmd-list [role="option"] span { flex: 1; min-width: 0; }
+.cmd-list [role="option"] small { flex: none; font: 400 12px/1 var(--caps); letter-spacing: .12em; text-transform: uppercase; color: var(--ink-faint); }
+.cmd-list [role="option"][aria-selected="true"] { background: var(--paper-2); color: var(--crimson); }
+.cmd-list .none { margin: 18px 10px; font-style: italic; color: var(--ink-soft); }
+.cmd kbd {
+  display: inline-block; flex: none; min-width: 24px; padding: 4px 6px; text-align: center; white-space: nowrap;
+  font: 400 12.5px/1 var(--caps); letter-spacing: .06em; color: var(--ink-soft);
+  background: var(--card); border: 1px solid var(--line); border-radius: 4px;
+}
+.cmd-foot { flex: none; display: flex; gap: 16px; margin: 0; padding: 9px 16px; border-top: 1px solid var(--line); font: 400 12.5px/1 var(--caps); letter-spacing: .08em; color: var(--ink-soft); }
+.cmd-foot span { display: inline-flex; align-items: center; gap: 5px; }
+.cmd-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px 12px 18px; border-bottom: 1px solid var(--line); }
+.cmd-head h1 { font: 400 22px/1.2 var(--display); }
+.cmd-x { padding: 5px 8px; font: 400 12.5px/1 var(--caps); letter-spacing: .06em; color: var(--ink-soft); background: var(--card); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.cmd-x:focus-visible, .cmd input:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
+#keyhelp dl { margin: 0; }
+#keyhelp dl div { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 6px 10px; font-size: 17px; line-height: 1.3; }
+#keyhelp dt { min-width: 0; }
+#keyhelp dd { flex: none; display: flex; gap: 4px; margin: 0; }
+@media print { .cmd { display: none; } }
